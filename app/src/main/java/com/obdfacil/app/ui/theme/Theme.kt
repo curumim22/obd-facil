@@ -23,7 +23,8 @@ object Palette {
 }
 
 fun Level.color(): Color = when (this) {
-    Level.OK, Level.INFO -> Palette.Good
+    Level.OK -> Palette.Good
+    Level.INFO -> Palette.Info
     Level.WARNING -> Palette.Warn
     Level.CRITICAL -> Palette.Bad
 }

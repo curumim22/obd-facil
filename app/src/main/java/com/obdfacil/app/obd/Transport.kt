@@ -6,9 +6,18 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.util.UUID
+
+/** Timeout explícito ao aguardar o prompt '>' do adaptador ELM327. */
+class ObdTimeoutException(message: String) : IOException(message)
+
+/** Tipo de adaptador OBD2 suportado/configurado. */
+enum class AdapterType(val label: String) {
+    CLASSIC_SPP("Bluetooth Clássico (SPP)"),
+}
 
 /** Canal de texto com o adaptador: envia um comando e devolve a resposta até o prompt '>'. */
 interface ObdTransport {
@@ -17,43 +26,74 @@ interface ObdTransport {
     fun close()
 }
 
-/** Adaptador ELM327 Bluetooth clássico (perfil SPP). */
+/** Adaptador ELM327 Bluetooth clássico (perfil SPP / RFCOMM). */
 @SuppressLint("MissingPermission")
 class BluetoothTransport(
     private val adapter: BluetoothAdapter,
     private val device: BluetoothDevice,
 ) : ObdTransport {
 
+    private val socketLock = Any()
     private var socket: BluetoothSocket? = null
+    @Volatile private var closed = false
 
     override suspend fun connect() = withContext(Dispatchers.IO) {
+        closed = false
         runCatching { adapter.cancelDiscovery() }
-        val s = try {
-            device.createRfcommSocketToServiceRecord(SPP_UUID).also { it.connect() }
+        val primary = device.createRfcommSocketToServiceRecord(SPP_UUID)
+        synchronized(socketLock) {
+            if (closed) {
+                runCatching { primary.close() }
+                throw IOException("Conexão cancelada.")
+            }
+            socket = primary
+        }
+        try {
+            primary.connect()
         } catch (first: IOException) {
-            // Muitos adaptadores genéricos só aceitam o canal 1 direto
-            try {
+            runCatching { primary.close() }
+            if (closed) throw IOException("Conexão cancelada.", first)
+            // Muitos adaptadores genéricos só aceitam o canal RFCOMM 1 direto
+            val fallback = try {
                 val m = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
-                (m.invoke(device, 1) as BluetoothSocket).also { it.connect() }
+                m.invoke(device, 1) as BluetoothSocket
             } catch (e: Exception) {
-                throw IOException("Não foi possível conectar ao adaptador. Verifique se o carro está ligado e o adaptador encaixado.", first)
+                synchronized(socketLock) { socket = null }
+                throw IOException("Não foi possível conectar ao adaptador. Verifique se ele está no alcance e alimentado.", first)
+            }
+            synchronized(socketLock) {
+                if (closed) {
+                    runCatching { fallback.close() }
+                    throw IOException("Conexão cancelada.")
+                }
+                socket = fallback
+            }
+            try {
+                fallback.connect()
+            } catch (second: Exception) {
+                runCatching { fallback.close() }
+                synchronized(socketLock) { if (socket === fallback) socket = null }
+                throw IOException("Não foi possível conectar ao adaptador. Verifique se ele está encaixado na tomada OBD2.", first)
             }
         }
-        socket = s
     }
 
     override suspend fun send(command: String, timeoutMs: Long): String = withContext(Dispatchers.IO) {
-        val s = socket ?: throw IOException("Adaptador desconectado")
+        val s = synchronized(socketLock) { socket } ?: throw IOException("Adaptador desconectado")
+        if (!s.isConnected) throw IOException("Adaptador desconectado")
         val input = s.inputStream
         val output = s.outputStream
-        // Descarta sobras de respostas anteriores
-        while (input.available() > 0) input.read()
+        // Descarta sobras de respostas anteriores antes de enviar novo comando
+        while (input.available() > 0) {
+            if (input.read() < 0) throw IOException("Conexão encerrada")
+        }
         output.write((command + "\r").toByteArray())
         output.flush()
 
         val sb = StringBuilder()
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
+            ensureActive()
             if (input.available() > 0) {
                 val c = input.read()
                 if (c < 0) throw IOException("Conexão encerrada")
@@ -63,12 +103,19 @@ class BluetoothTransport(
                 delay(5)
             }
         }
-        sb.toString()
+        throw ObdTimeoutException("Tempo esgotado aguardando resposta do adaptador para $command")
     }
 
     override fun close() {
-        runCatching { socket?.close() }
-        socket = null
+        closed = true
+        val s = synchronized(socketLock) {
+            val current = socket
+            socket = null
+            current
+        }
+        runCatching { s?.inputStream?.close() }
+        runCatching { s?.outputStream?.close() }
+        runCatching { s?.close() }
     }
 
     companion object {
@@ -78,18 +125,20 @@ class BluetoothTransport(
 
 /**
  * Simula um ELM327 ligado num Peugeot 206 1.4 Flex, para testar o app sem o carro.
- * Responde no mesmo formato de texto do adaptador real (protocolo K-Line).
+ * Responde no mesmo formato de texto do adaptador real (protocolo K-Line), incluindo
+ * simulação de adaptador alimentado com ignição desligada (ECU adormecida).
  */
 class DemoTransport : ObdTransport {
     @Volatile var simulateOverheat = false
     @Volatile var simulateLowBattery = false
+    @Volatile var simulateIgnitionOff = false
     private var dtcsCleared = false
     private val start = System.currentTimeMillis()
 
-    override suspend fun connect() { delay(1200) }
+    override suspend fun connect() { delay(600) }
 
     override suspend fun send(command: String, timeoutMs: Long): String {
-        delay(40)
+        delay(35)
         val t = (System.currentTimeMillis() - start) / 1000.0
         val cmd = command.uppercase().replace(" ", "")
         fun hex(v: Int) = "%02X".format(v.coerceIn(0, 255))
@@ -105,11 +154,24 @@ class DemoTransport : ObdTransport {
         }.coerceAtLeast(0.0)
         val rpm = if (speed < 1) 850 + Math.sin(t * 3) * 25 else 1400 + speed * 28 + Math.sin(t) * 80
 
+        // Comandos AT são respondidos pelo próprio chip ELM327 (alimentado pelo pino 16 / 12V contínuo),
+        // mesmo quando a ignição está desligada e a ECU do motor está adormecida.
+        if (cmd == "ATZ") return "ELM327 v1.5\r\r"
+        if (cmd == "ATRV") {
+            return when {
+                simulateLowBattery -> "11.6V\r"
+                simulateIgnitionOff -> "12.5V\r"
+                rpm > 400 -> "14.1V\r"
+                else -> "12.5V\r"
+            }
+        }
+        if (cmd == "ATDPN") return "A3\r"
+        if (cmd.startsWith("AT")) return "OK\r"
+
+        // Com a ignição desligada, o barramento K-Line / CAN não responde aos modos OBD (01, 03, 04, 07)
+        if (simulateIgnitionOff) return "UNABLE TO CONNECT\r"
+
         return when {
-            cmd == "ATZ" -> "ELM327 v1.5\r\r"
-            cmd == "ATRV" -> if (simulateLowBattery) "11.6V\r" else if (rpm > 400) "14.1V\r" else "12.5V\r"
-            cmd == "ATDPN" -> "A3\r"
-            cmd.startsWith("AT") -> "OK\r"
             cmd == "0100" -> "4100BE3EB811\r"
             cmd == "0120" -> "412080000000\r"   // 0x42 não suportado (comum em carros antigos)
             cmd == "0140" -> "NO DATA\r"

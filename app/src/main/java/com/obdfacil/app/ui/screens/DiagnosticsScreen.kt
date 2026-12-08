@@ -50,7 +50,8 @@ fun Severity.color() = when (this) { Severity.CRITICAL -> Palette.Bad; Severity.
 @Composable
 fun DiagnosticsScreen(s: UiState, vm: CarSession) {
     var confirmClear by remember { mutableStateOf(false) }
-    val connected = s.conn == ConnState.CONNECTED
+    val connected = s.conn == ConnState.CONNECTED_ACTIVE
+    val waitingIgnition = s.conn == ConnState.ADAPTER_CONNECTED_ECU_ASLEEP
     val all = s.stored + s.pending
     val fmt = remember { SimpleDateFormat("dd/MM 'às' HH:mm", Locale("pt", "BR")) }
 
@@ -90,7 +91,9 @@ fun DiagnosticsScreen(s: UiState, vm: CarSession) {
                 Spacer(Modifier.width(8.dp))
                 Text("Procurar falhas", style = MaterialTheme.typography.titleMedium)
             }
-            if (!connected) Text("Conecte ao carro na aba Painel para fazer uma nova leitura.",
+            if (!connected) Text(
+                if (waitingIgnition) "O adaptador está conectado, mas a ignição está desligada. Gire a chave para ler as falhas."
+                else "Conecte ao carro na aba Painel para fazer uma nova leitura.",
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 6.dp))
         }
