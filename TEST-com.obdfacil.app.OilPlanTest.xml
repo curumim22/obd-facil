@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.obdfacil.app.OilPlanTest" tests="6" skipped="0" failures="0" errors="0" timestamp="2026-12-08T00:29:46.937Z" hostname="runnervm5g69j" time="0.002">
+  <properties/>
+  <testcase name="dueByTime" classname="com.obdfacil.app.OilPlanTest" time="0.001"/>
+  <testcase name="noMonthLimit" classname="com.obdfacil.app.OilPlanTest" time="0.0"/>
+  <testcase name="inDay" classname="com.obdfacil.app.OilPlanTest" time="0.0"/>
+  <testcase name="soonByKm" classname="com.obdfacil.app.OilPlanTest" time="0.0"/>
+  <testcase name="unknownOdometer" classname="com.obdfacil.app.OilPlanTest" time="0.0"/>
+  <testcase name="dueByKm" classname="com.obdfacil.app.OilPlanTest" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>
